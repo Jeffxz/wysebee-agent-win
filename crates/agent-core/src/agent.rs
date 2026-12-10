@@ -4,7 +4,9 @@
 //! window and menu: [`Agent::status`], [`Agent::start_pairing`], [`Agent::cancel_pairing`],
 //! [`Agent::allow`], [`Agent::revoke`], [`Agent::allow_skill`], [`Agent::revoke_skill`],
 //! [`Agent::skill_folder`], [`Agent::add_folder`], [`Agent::update_folder`],
-//! [`Agent::remove_folder`], [`Agent::set_paused`], [`Agent::unpair`], [`Agent::set_cloud_url`].
+//! [`Agent::remove_folder`], [`Agent::set_paused`], [`Agent::unpair`], [`Agent::set_cloud_url`];
+//! and to pair by signing in (2026-12-09), [`Agent::sign_in`], [`Agent::reconnect`] and
+//! [`Agent::cancel_sign_in`].
 //!
 //! What binds (the agent-link protocol):
 //!
@@ -35,9 +37,10 @@ use tokio::task::AbortHandle;
 use crate::approvals::{AgentName, ApprovedScript, ApprovedSkill, Link, Standing, State, Store};
 use crate::cloud::{self, Source};
 use crate::folders::{self, Folder, Mode};
-use crate::link::{self, Call, Client, Failure, Poll};
+use crate::link::{self, Call, Client, Failure, Poll, Taken};
 use crate::programs::{self, Program};
 use crate::secrets::SecretStore;
+use crate::signin::{self, Account};
 use crate::skills::{self, Entry, SyncedFile};
 
 /// The times the link keeps. The app uses [`Timing::default`]; the tests shorten them.
@@ -60,6 +63,8 @@ pub struct Timing {
     pub download: Duration,
     /// How long the screen is let settle after an action before its new screenshot.
     pub settle: Duration,
+    /// How long the person has to sign in in their browser.
+    pub sign_in: Duration,
 }
 
 impl Default for Timing {
@@ -73,6 +78,7 @@ impl Default for Timing {
             grace: Duration::from_secs(15),
             download: Duration::from_secs(60),
             settle: Duration::from_millis(600),
+            sign_in: Duration::from_secs(300),
         }
     }
 }
@@ -83,6 +89,9 @@ impl Timing {
         self.backoff[failures.min(self.backoff.len() - 1)]
     }
 }
+
+/// Opens a web page in the person's browser.
+pub type OpenUrl = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 /// Everything the agent is handed. **Nothing here falls back to a real default**: the
 /// shell names the real folders, Credential Manager and environment; a test names temporary ones.
@@ -106,6 +115,21 @@ pub struct Options {
     pub timing: Timing,
     /// The display, the mouse and the keyboard (screen.rs); none: this PC has no screen to show.
     pub screen: Option<Arc<dyn crate::screen::Screen>>,
+    /// Open a web page in the person's browser: the provider's sign-in page (the shell's
+    /// opener; a test's fake browser).
+    pub open_url: OpenUrl,
+    /// The ports the provider may send the person back to, the first free one taken
+    /// ([`signin::CALLBACK_PORTS`]; `[0]` in the tests: any free one).
+    pub callback_ports: Vec<u16>,
+}
+
+/// A name the person typed that is an agent's already, and what may be done about it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TakenStatus {
+    /// What the person typed.
+    pub typed: String,
+    #[serde(flatten)]
+    pub taken: Taken,
 }
 
 /// One program in the window.
@@ -212,6 +236,27 @@ pub struct Status {
     pub cloud_default: String,
     pub device_name: String,
     pub version: String,
+    /// Who signed in to pair this PC, when it was paired by signing in.
+    pub account: Option<Account>,
+    /// The person's browser is open on the sign-in page.
+    pub signing_in: bool,
+    /// The name typed is an agent's already: the person may use it (`reconnect`), take it
+    /// over from the device that has it (`replace`), or type another.
+    pub taken: Option<TakenStatus>,
+    /// This server's sign-in is not one the app can do: pair with a code.
+    pub code_only: bool,
+}
+
+/// A pairing offered to the person who signed in, kept in memory (never on disk) until it is
+/// used or runs out, with their token for a claim: a reconnect after a taken name needs no
+/// second sign-in.
+#[derive(Clone)]
+struct KeptOffer {
+    cloud: String,
+    token: String,
+    expires_at: Instant,
+    access_token: Option<String>,
+    account: Account,
 }
 
 /// What one turn of the loop did.
@@ -258,6 +303,10 @@ struct Runtime {
     again: bool,
     /// Why a skill's files could not all be downloaded, by skill.
     download_errors: HashMap<String, String>,
+    offer: Option<KeptOffer>,
+    taken: Option<TakenStatus>,
+    signing_in: bool,
+    code_only: bool,
 }
 
 type Hook = Arc<dyn Fn() + Send + Sync>;
@@ -276,6 +325,8 @@ struct Inner {
     attention: Mutex<Option<Hook>>,
     /// Developer access's background jobs.
     jobs: crate::dev::Jobs,
+    /// Stops a sign-in waiting for the person's browser.
+    stop_sign_in: Notify,
 }
 
 #[derive(Clone)]
@@ -329,12 +380,13 @@ impl Agent {
             opts,
             store,
             client: Client::new(),
-            rt: Mutex::new(Runtime { secret: None, connected: false, refused: None, note: None, running: HashMap::new(), seen_waiting, storing: false, again: false, download_errors: HashMap::new() }),
+            rt: Mutex::new(Runtime { secret: None, connected: false, refused: None, note: None, running: HashMap::new(), seen_waiting, storing: false, again: false, download_errors: HashMap::new(), offer: None, taken: None, signing_in: false, code_only: false }),
             kick: Notify::new(),
             pairing: tokio::sync::Mutex::new(()),
             skilling: tokio::sync::Mutex::new(()),
             attention: Mutex::new(None),
             jobs: crate::dev::Jobs::default(),
+            stop_sign_in: Notify::new(),
         }))
     }
 
@@ -408,6 +460,10 @@ impl Agent {
             cloud_default: cloud::default_url(self.0.opts.cloud_url.as_deref()).0,
             device_name: link::device_name(&self.0.opts.device_name),
             version: self.0.opts.version.clone(),
+            account: state.account.clone().filter(|_| link.is_some()),
+            signing_in: rt.signing_in,
+            taken: if link.is_none() { rt.taken.clone() } else { None },
+            code_only: rt.code_only,
         }
     }
 
@@ -502,22 +558,207 @@ impl Agent {
         let (base, _) = self.cloud();
         let secret = link::new_secret();
         let t = &self.0.opts.timing;
-        let started = self.0.client.start(&base, &name, &secret, &self.0.opts.device_name, &self.0.opts.version, t.quick).await.map_err(|f| f.message().to_string())?;
+        let started = self.0.client.start(&base, &name, &secret, &self.0.opts.device_name, &self.0.opts.version, None, t.quick).await.map_err(|f| f.message().to_string())?;
+        self.keep_started(&base, name, secret, started, None)
+    }
+
+    /// A pairing the cloud made: the secret into its store, the link into the state file, and
+    /// the loop woken. Its `agent`: paired already (signed in); else waiting for its `code`.
+    fn keep_started(&self, base: &str, name: String, secret: String, started: link::Started, account: Option<Account>) -> Result<(), String> {
         self.0.opts.secrets.set(&secret)?;
+        let signed_in = account.is_some();
+        let link::Started { id, code, expires_in, agent } = started;
         self.0.store.update(|s| {
             s.forget_link();
-            s.link = Some(Link { id: started.id.clone(), cloud_url: base.clone(), name, code: Some(started.code.clone()), expires_at: Some(now() + started.expires_in), agent: None });
+            let expires_at = agent.is_none().then(|| now() + expires_in);
+            s.link = Some(Link { id: id.clone(), cloud_url: base.to_string(), name, code: code.filter(|_| agent.is_none()), expires_at, agent });
+            if signed_in {
+                s.account = account;
+                s.signed_out = false;
+            }
         });
         {
             let mut rt = self.0.rt.lock().unwrap();
             rt.secret = Some(secret);
             rt.refused = None;
             rt.note = None;
+            rt.taken = None;
             rt.connected = true;
+            if signed_in {
+                // Used: an offer pairs once.
+                rt.offer = None;
+            }
         }
-        tracing::info!(link = %started.id, "pairing_started");
+        tracing::info!(link = %id, signed_in, "pairing_started");
         self.0.kick.notify_one();
         Ok(())
+    }
+
+    /// The offer kept from this sign-in, if it is this cloud's and still good for a while.
+    fn kept_offer(&self, base: &str) -> Option<KeptOffer> {
+        let mut rt = self.0.rt.lock().unwrap();
+        match &rt.offer {
+            Some(o) if o.cloud == base && o.expires_at > Instant::now() + Duration::from_secs(5) => Some(o.clone()),
+            _ => {
+                rt.offer = None;
+                None
+            }
+        }
+    }
+
+    /// Sign in in the person's browser (OpenID Connect, PKCE, the loopback redirect): their
+    /// access token and who they are.
+    async fn browser_sign_in(&self, issuer: &str, client_id: &str, audience: &str, connection: &str, sign_up: bool) -> Result<(String, Account), String> {
+        let t = &self.0.opts.timing;
+        let cant = || "Wysebee's sign-in could not be reached. Check your connection, then try again.".to_string();
+        let discovery = self.0.client.get_json(&format!("{issuer}.well-known/openid-configuration"), t.quick).await.map_err(|_| cant())?;
+        let (authorize, token_endpoint) = signin::endpoints_of(&discovery).ok_or_else(cant)?;
+        let (listener, port) = signin::listen(&self.0.opts.callback_ports).await?;
+        let redirect = signin::redirect_uri(port);
+        let pkce = signin::Pkce::new();
+        let state = signin::random_string(16);
+        let fresh = self.0.store.get().signed_out;
+        let url = signin::authorize_url(&authorize, &signin::Authorize { client_id, redirect_uri: &redirect, audience, connection, challenge: &pkce.challenge, state: &state, sign_up, fresh })?;
+        (self.0.opts.open_url)(&url).map_err(|e| format!("Your browser could not be opened: {e}"))?;
+        tracing::info!("sign_in_opened");
+        let waited = {
+            let stop = self.0.stop_sign_in.notified();
+            tokio::pin!(stop);
+            stop.as_mut().enable();
+            self.0.rt.lock().unwrap().signing_in = true;
+            let waited = tokio::select! {
+                w = signin::wait_for_code(listener, &state, t.sign_in) => Some(w),
+                _ = stop => None,
+            };
+            self.0.rt.lock().unwrap().signing_in = false;
+            waited
+        };
+        let code = match waited {
+            None => return Err("Signing in was cancelled.".into()),
+            Some(Ok(code)) => code,
+            Some(Err(signin::Waited::TimedOut)) => return Err("Signing in took too long. Try again.".into()),
+            Some(Err(signin::Waited::No(signin::NoCode::Cancelled))) => return Err("Signing in was cancelled.".into()),
+            Some(Err(signin::Waited::No(signin::NoCode::Failed))) => return Err("Signing in did not work. Try again.".into()),
+        };
+        let tokens = self.0.client.token(&token_endpoint, client_id, &code, &pkce.verifier, &redirect, t.quick).await.map_err(|f| f.message().to_string())?;
+        Ok((tokens.access_token, signin::account_of(&tokens.id_token)))
+    }
+
+    /// A pairing offered to whoever signs in now (or, self-hosted and open, the owner), kept.
+    async fn new_offer(&self, base: &str, sign_up: bool) -> Result<KeptOffer, String> {
+        let t = &self.0.opts.timing;
+        let config = self.0.client.get_json(&format!("{base}{}", signin::WEB_CONFIG), t.quick).await.map_err(|f| f.message().to_string())?;
+        let (access_token, account) = match signin::mode_of(&config) {
+            signin::Mode::Code => {
+                self.0.rt.lock().unwrap().code_only = true;
+                return Err("This server's sign-in cannot be done from the app. Pair with a code instead.".into());
+            }
+            signin::Mode::Open => (None, Account::default()),
+            signin::Mode::Oidc { issuer, client_id, audience, connection } => {
+                let (token, account) = self.browser_sign_in(&issuer, &client_id, &audience, &connection, sign_up).await?;
+                (Some(token), account)
+            }
+        };
+        let offer = self.0.client.offer(base, access_token.as_deref(), t.quick).await.map_err(|f| f.message().to_string())?;
+        let kept = KeptOffer { cloud: base.to_string(), token: offer.token, expires_at: Instant::now() + Duration::from_secs(offer.expires_in), access_token, account };
+        self.0.rt.lock().unwrap().offer = Some(kept.clone());
+        Ok(kept)
+    }
+
+    /// The offer to pair with: the one kept from this sign-in, else a new one (signing in).
+    async fn offer_for(&self, base: &str, sign_up: bool) -> Result<(KeptOffer, bool), String> {
+        match self.kept_offer(base) {
+            Some(o) => Ok((o, true)),
+            None => Ok((self.new_offer(base, sign_up).await?, false)),
+        }
+    }
+
+    /// A name refused as an agent's already: said in the status, for the person's choice.
+    fn taken(&self, typed: &str, taken: Taken) {
+        let mut rt = self.0.rt.lock().unwrap();
+        rt.taken = Some(TakenStatus { typed: typed.to_string(), taken });
+        rt.refused = None;
+        rt.note = None;
+    }
+
+    /// Sign in (or, `sign_up`, make an account) in the person's browser and pair this PC as a
+    /// new agent called `typed` — no code. A name that is an agent's already is said in the
+    /// status (`taken`) and answers `Ok`: the person then uses that agent
+    /// ([`Agent::reconnect`]) or types another. A server whose sign-in the app cannot do says
+    /// so (`code_only`): pair with a code ([`Agent::start_pairing`]).
+    pub async fn sign_in(&self, typed: &str, sign_up: bool) -> Result<(), String> {
+        let name = link::agent_name(typed)?;
+        let _one = self.0.pairing.lock().await;
+        if self.0.store.get().link.is_some() {
+            return Err("This PC is already paired, or waiting for its code.".into());
+        }
+        {
+            let mut rt = self.0.rt.lock().unwrap();
+            rt.taken = None;
+            rt.refused = None;
+            rt.note = None;
+        }
+        let (base, _) = self.cloud();
+        let t = &self.0.opts.timing;
+        // Twice at most: an offer kept from a refused name may have run out meanwhile; a new
+        // one that the cloud does not know is said.
+        loop {
+            let (offer, kept) = self.offer_for(&base, sign_up).await?;
+            let secret = link::new_secret();
+            match self.0.client.start(&base, &name, &secret, &self.0.opts.device_name, &self.0.opts.version, Some(&offer.token), t.quick).await {
+                Ok(started) => return self.keep_started(&base, name, secret, started, Some(offer.account)),
+                Err(Failure::Taken(taken, _)) => {
+                    self.taken(&name, taken);
+                    return Ok(());
+                }
+                Err(Failure::OfferGone(m)) => {
+                    self.0.rt.lock().unwrap().offer = None;
+                    if !kept {
+                        return Err(m);
+                    }
+                }
+                Err(f) => return Err(f.message().to_string()),
+            }
+        }
+    }
+
+    /// The person chose to use the agent their name is already (the status's `taken`): pair
+    /// this PC with it — it keeps its chats, settings and tools. As Wysebee's own "reconnect"
+    /// after a code is typed: a code is started here and claimed as the signed-in person
+    /// (their token, kept from the sign-in; signed in again if it has gone). With `replace`
+    /// (the person was told another device has it, and that continuing unpairs that one), the
+    /// cloud unpairs that device first.
+    pub async fn reconnect(&self, replace: bool) -> Result<(), String> {
+        let _one = self.0.pairing.lock().await;
+        // A taken name is said only while unpaired: pairing forgets it.
+        let Some(taken) = self.0.rt.lock().unwrap().taken.clone() else {
+            return Err("There is no agent to use: type a name and sign in.".into());
+        };
+        let (base, _) = self.cloud();
+        let t = &self.0.opts.timing;
+        let (offer, _) = self.offer_for(&base, false).await?;
+        let secret = link::new_secret();
+        let started = self.0.client.start(&base, &taken.typed, &secret, &self.0.opts.device_name, &self.0.opts.version, None, t.quick).await.map_err(|f| f.message().to_string())?;
+        let code = started.code.ok_or("Wysebee Cloud's answer could not be read.")?;
+        // Nobody polls that code if the claim fails: the cloud lets it run out.
+        match self.0.client.claim(&base, offer.access_token.as_deref(), &code, &taken.typed, replace, t.quick).await {
+            Ok(agent) => self.keep_started(&base, taken.typed, secret, link::Started { id: started.id, code: None, expires_in: 0, agent: Some(agent) }, Some(offer.account)),
+            Err(Failure::Taken(again, _)) => {
+                self.taken(&taken.typed, again);
+                Ok(())
+            }
+            Err(f) => {
+                if matches!(f, Failure::SignedOut(_)) {
+                    self.0.rt.lock().unwrap().offer = None;
+                }
+                Err(f.message().to_string())
+            }
+        }
+    }
+
+    /// Stop waiting for the person to sign in in their browser.
+    pub fn cancel_sign_in(&self) {
+        self.0.stop_sign_in.notify_waiters();
     }
 
     /// Tell the cloud the link is over (best effort), whether it was reached.
@@ -533,6 +774,7 @@ impl Agent {
             let mut rt = self.0.rt.lock().unwrap();
             rt.refused = None;
             rt.note = None;
+            rt.taken = None;
         }
         let _one = self.0.pairing.lock().await;
         if let Some(link) = self.0.store.get().link.filter(|l| l.agent.is_none()) {
@@ -548,6 +790,8 @@ impl Agent {
         if let Some(link) = self.0.store.get().link {
             let told = self.tell_unpaired(&link).await;
             self.forget((!told).then_some("Wysebee Cloud could not be told. Unpair this PC in Wysebee too, under Devices."));
+            // Signed out: the next sign-in asks for the person again.
+            self.0.store.update(|s| s.signed_out = true);
             tracing::info!(told, "unpaired_here");
             self.0.kick.notify_one();
         }

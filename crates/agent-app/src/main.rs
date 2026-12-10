@@ -119,6 +119,24 @@ async fn start_pairing(agent: State<'_, Agent>, name: String) -> Result<(), Stri
     agent.start_pairing(&name).await
 }
 
+/// Sign in (or, `sign_up`, make an account) in the person's browser, and pair as `name`.
+#[tauri::command]
+async fn sign_in(agent: State<'_, Agent>, name: String, sign_up: bool) -> Result<(), String> {
+    agent.sign_in(&name, sign_up).await
+}
+
+/// Use the agent the typed name is already; `replace`: take it over from the device that has it.
+#[tauri::command]
+async fn reconnect(agent: State<'_, Agent>, replace: bool) -> Result<(), String> {
+    agent.reconnect(replace).await
+}
+
+#[tauri::command]
+async fn cancel_sign_in(agent: State<'_, Agent>) -> Result<(), String> {
+    agent.cancel_sign_in();
+    Ok(())
+}
+
 #[tauri::command]
 async fn cancel_pairing(agent: State<'_, Agent>) -> Result<(), String> {
     agent.cancel_pairing().await;
@@ -278,6 +296,15 @@ fn main() {
         version: agent_core::VERSION.into(),
         timing: Timing::default(),
         screen: Some(desktop.clone()),
+        // The provider's sign-in page, in the person's default browser: rundll32's URL handler
+        // with the address as its one argument (an https address the core checked; no shell).
+        // Its exit code says nothing useful, as explorer's does not: only starting it is checked.
+        open_url: Arc::new(|url: &str| {
+            let windows = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            let rundll32 = windows.join("System32").join("rundll32.exe");
+            std::process::Command::new(rundll32).arg("url.dll,FileProtocolHandler").arg(url).spawn().map(|_| ()).map_err(|e| e.to_string())
+        }),
+        callback_ports: agent_core::signin::CALLBACK_PORTS.to_vec(),
     });
     tracing::info!(version = agent_core::VERSION, state_dir = %state_dir.display(), cloud = %agent.cloud().0, "agent_starting");
 
@@ -285,7 +312,7 @@ fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(agent)
-        .invoke_handler(tauri::generate_handler![status, start_pairing, cancel_pairing, allow, revoke, allow_skill, revoke_skill, show_skill_folder, choose_folder, add_folder, update_folder, remove_folder, set_paused, set_any_program, set_screen_control, set_dev_access, set_android_dev, unpair, set_cloud_url, set_autostart, set_theme])
+        .invoke_handler(tauri::generate_handler![status, start_pairing, sign_in, reconnect, cancel_sign_in, cancel_pairing, allow, revoke, allow_skill, revoke_skill, show_skill_folder, choose_folder, add_folder, update_folder, remove_folder, set_paused, set_any_program, set_screen_control, set_dev_access, set_android_dev, unpair, set_cloud_url, set_autostart, set_theme])
         .setup(move |app| {
             // Shown at launch only when there is something to do in it: pairing, or a
             // program or a skill waiting to be allowed. Otherwise the app starts in the notification area.

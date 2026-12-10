@@ -1,5 +1,8 @@
 //! The protocol's HTTP calls (the agent-link protocol): starting a pairing, the app's poll,
-//! answering a call, downloading a skill's file and unpairing. What they mean for the app is [`crate::agent`]'s.
+//! answering a call, downloading a skill's file and unpairing — and, for signing in
+//! (2026-12-09, [`crate::signin`]), the cloud's web config, the provider's discovery and token
+//! endpoints, a pairing offered to the person who signed in, and their claim of a code.
+//! What they mean for the app is [`crate::agent`]'s.
 //!
 //! All under `/api/v1/agent-links` on the cloud the link was made with. The app's own
 //! routes carry its secret as `Authorization: Bearer`; redirects are not followed, so the
@@ -13,6 +16,8 @@ use rand::RngCore;
 use regex::Regex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+
+use crate::approvals::AgentName;
 
 pub const ROUTES: &str = "/api/v1/agent-links";
 /// The agent type this app is: its key in Wysebee Cloud's `agent_types`, "Wysebee Windows Agent"
@@ -77,12 +82,25 @@ pub fn shown_code(code: &str) -> String {
     }
 }
 
-/// A pairing that started.
+/// A pairing that started: with a code to show, or (started with an offer, 2026-12-09)
+/// paired at once with `agent`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Started {
     pub id: String,
-    pub code: String,
+    pub code: Option<String>,
     pub expires_in: u64,
+    pub agent: Option<AgentName>,
+}
+
+/// What a `name_taken` refusal says: the agent that has the name, and whether this PC may be
+/// given to it — `reconnect` when no device holds it now (the person signed out here, say),
+/// `replace` when another device does (giving it to this one unpairs that one). The cloud
+/// allows either only for an agent made for this kind of device.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Taken {
+    pub agent: AgentName,
+    pub reconnect: bool,
+    pub replace: bool,
 }
 
 /// A call handed to this app.
@@ -115,12 +133,18 @@ pub enum Failure {
     Refused(String),
     /// No usable answer: offline, the cloud down, or an answer that could not be read.
     Unreachable(String),
+    /// The name is an agent's already (`name_taken`, with what the cloud said of it).
+    Taken(Taken, String),
+    /// The offer is unknown, used or has run out (`offer_unknown`).
+    OfferGone(String),
+    /// 401 or 403 where the person's token was sent: it is no good (any more).
+    SignedOut(String),
 }
 
 impl Failure {
     pub fn message(&self) -> &str {
         match self {
-            Failure::Refused(m) | Failure::Unreachable(m) => m,
+            Failure::Refused(m) | Failure::Unreachable(m) | Failure::Taken(_, m) | Failure::OfferGone(m) | Failure::SignedOut(m) => m,
         }
     }
 }
@@ -131,15 +155,57 @@ fn unreachable(e: reqwest::Error) -> Failure {
     Failure::Unreachable(if e.is_timeout() { "Wysebee Cloud did not answer in time.".into() } else { "Wysebee Cloud could not be reached.".into() })
 }
 
-/// The cloud's sentence in an error answer (`{"detail": "..."}`), else one naming the
-/// status.
+/// The cloud's sentence in an error answer (`{"detail": "...", "code": "..."}`), else one
+/// naming the status. A `name_taken` that says which agent is [`Failure::Taken`]; an
+/// `offer_unknown`, [`Failure::OfferGone`].
 async fn refusal(response: reqwest::Response) -> Failure {
     let status = response.status().as_u16();
-    let detail = response.json::<Value>().await.ok().and_then(|v| v.get("detail").and_then(Value::as_str).map(str::to_string));
-    match detail {
-        Some(d) if !d.trim().is_empty() => Failure::Refused(d),
+    let body = response.json::<Value>().await.unwrap_or(Value::Null);
+    let detail = body.get("detail").and_then(Value::as_str).map(str::to_string);
+    match (body["code"].as_str(), detail) {
+        (Some("name_taken"), Some(d)) if body["agent"].is_object() => {
+            let agent = &body["agent"];
+            let name = agent["name"].as_str().unwrap_or("").to_string();
+            let label = agent["label"].as_str().map_or_else(|| name.clone(), str::to_string);
+            Failure::Taken(Taken { agent: AgentName { name, label }, reconnect: body["reconnect"] == true, replace: body["replace"] == true }, d)
+        }
+        (Some("offer_unknown"), Some(d)) => Failure::OfferGone(d),
+        (_, Some(d)) if !d.trim().is_empty() => Failure::Refused(d),
         _ => Failure::Unreachable(format!("Wysebee Cloud answered {status}.")),
     }
+}
+
+/// 401 and 403, where the person's token was sent, are [`Failure::SignedOut`].
+async fn refusal_signed_in(response: reqwest::Response) -> Failure {
+    match response.status().as_u16() {
+        401 | 403 => Failure::SignedOut("Your sign-in has run out. Sign in again.".into()),
+        _ => refusal(response).await,
+    }
+}
+
+/// An agent as the cloud names it (`{name, label}`); none when it names none.
+fn agent_of(v: &Value) -> Option<AgentName> {
+    let name = v.get("name").and_then(Value::as_str).filter(|n| !n.is_empty())?.to_string();
+    let label = v.get("label").and_then(Value::as_str).filter(|l| !l.is_empty()).map_or_else(|| name.clone(), str::to_string);
+    Some(AgentName { name, label })
+}
+
+/// A pairing offered to the person who signed in: its token, and how long it is good.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Offer {
+    pub token: String,
+    pub expires_in: u64,
+}
+
+/// The provider's answer to the code: the access token, and the ID token (who), if any.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tokens {
+    pub access_token: String,
+    pub id_token: String,
+}
+
+fn unreadable() -> Failure {
+    Failure::Unreachable("Wysebee Cloud's answer could not be read.".into())
 }
 
 pub struct Client {
@@ -158,20 +224,89 @@ impl Client {
         Client { http }
     }
 
-    /// Step 1 of pairing: `POST /start`, no auth.
-    pub async fn start(&self, base: &str, name: &str, secret: &str, mac: &str, version: &str, timeout: Duration) -> Result<Started, Failure> {
-        let body = json!({"kind": KIND, "name": name, "secret_hash": secret_hash(secret), "browser": device_name(mac), "extension_version": version});
+    /// Step 1 of pairing: `POST /start`, no auth. With `offer` (the person signed in,
+    /// 2026-12-09), the cloud pairs it at once as a new agent of that name; without, it
+    /// answers a code for the person to type (or claim: [`Client::claim`]).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start(&self, base: &str, name: &str, secret: &str, mac: &str, version: &str, offer: Option<&str>, timeout: Duration) -> Result<Started, Failure> {
+        let mut body = json!({"kind": KIND, "name": name, "secret_hash": secret_hash(secret), "browser": device_name(mac), "extension_version": version});
+        if let Some(offer) = offer {
+            body["offer"] = json!(offer);
+        }
         let response = self.http.post(format!("{base}{ROUTES}/start")).json(&body).timeout(timeout).send().await.map_err(unreachable)?;
         if !response.status().is_success() {
             return Err(refusal(response).await);
         }
         let v: Value = response.json().await.map_err(unreachable)?;
-        let text = |key: &str| v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
-        let (id, code) = (text("id"), text("code"));
-        if !valid_id(&id) || code.is_empty() || code.chars().count() > 16 || !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-            return Err(Failure::Unreachable("Wysebee Cloud's answer could not be read.".into()));
+        let id = v.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        let agent = v.get("agent").and_then(agent_of);
+        let code = v.get("code").and_then(Value::as_str).map(str::to_string);
+        let code_ok = |c: &String| !c.is_empty() && c.chars().count() <= 16 && c.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        match (&code, &agent) {
+            _ if !valid_id(&id) => return Err(unreadable()),
+            (Some(c), _) if !code_ok(c) => return Err(unreadable()),
+            (None, None) => return Err(unreadable()),
+            _ => {}
         }
-        Ok(Started { id, code, expires_in: v.get("expires_in").and_then(Value::as_u64).unwrap_or(600) })
+        Ok(Started { id, code: code.filter(|_| agent.is_none()), expires_in: v.get("expires_in").and_then(Value::as_u64).unwrap_or(600), agent })
+    }
+
+    /// `GET` a JSON document: the cloud's web config, the provider's discovery.
+    pub async fn get_json(&self, url: &str, timeout: Duration) -> Result<Value, Failure> {
+        let response = self.http.get(url).header("Accept", "application/json").timeout(timeout).send().await.map_err(unreachable)?;
+        if !response.status().is_success() {
+            return Err(refusal(response).await);
+        }
+        response.json().await.map_err(unreachable)
+    }
+
+    /// The code and its PKCE verifier, for the person's tokens (`POST <token endpoint>`).
+    pub async fn token(&self, endpoint: &str, client_id: &str, code: &str, verifier: &str, redirect_uri: &str, timeout: Duration) -> Result<Tokens, Failure> {
+        let form = [("grant_type", "authorization_code"), ("client_id", client_id), ("code", code), ("code_verifier", verifier), ("redirect_uri", redirect_uri)];
+        let response = self.http.post(endpoint).header("Accept", "application/json").form(&form).timeout(timeout).send().await.map_err(unreachable)?;
+        let failed = || Failure::SignedOut("Signing in did not work. Try again.".into());
+        if !response.status().is_success() {
+            return Err(failed());
+        }
+        let v: Value = response.json().await.map_err(|_| failed())?;
+        let access_token = v["access_token"].as_str().filter(|t| !t.is_empty()).ok_or_else(failed)?.to_string();
+        Ok(Tokens { access_token, id_token: v["id_token"].as_str().unwrap_or("").to_string() })
+    }
+
+    /// A pairing offered to the person `token` is (none: an open self-hosted server's owner):
+    /// `POST /offers`.
+    pub async fn offer(&self, base: &str, token: Option<&str>, timeout: Duration) -> Result<Offer, Failure> {
+        let mut request = self.http.post(format!("{base}{ROUTES}/offers")).json(&json!({})).timeout(timeout);
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.map_err(unreachable)?;
+        if !response.status().is_success() {
+            return Err(refusal_signed_in(response).await);
+        }
+        let v: Value = response.json().await.map_err(unreachable)?;
+        let token = v["token"].as_str().filter(|t| !t.is_empty()).ok_or_else(unreadable)?.to_string();
+        Ok(Offer { token, expires_in: v["expires_in"].as_u64().filter(|s| *s > 0).unwrap_or(600) })
+    }
+
+    /// Claim the pairing waiting with `code` as the person `token` is: `POST /claim` with
+    /// `reconnect` (the agent named `name`, which keeps everything) and, when the person said
+    /// so, `replace` (the device holding it now is unpaired). The agent it was given to.
+    pub async fn claim(&self, base: &str, token: Option<&str>, code: &str, name: &str, replace: bool, timeout: Duration) -> Result<AgentName, Failure> {
+        let mut body = json!({"code": code, "name": name, "reconnect": true});
+        if replace {
+            body["replace"] = json!(true);
+        }
+        let mut request = self.http.post(format!("{base}{ROUTES}/claim")).json(&body).timeout(timeout);
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.map_err(unreachable)?;
+        if !response.status().is_success() {
+            return Err(refusal_signed_in(response).await);
+        }
+        let v: Value = response.json().await.map_err(unreachable)?;
+        v.get("agent").and_then(agent_of).ok_or_else(unreadable)
     }
 
     /// The app's poll: `POST /{id}/poll?wait=<wait>` with its status.
@@ -275,5 +410,11 @@ mod tests {
         assert!(valid_id("0123abcdEF_-") && !valid_id("") && !valid_id("a/b") && !valid_id("..") && !valid_id(&"a".repeat(65)));
         assert_eq!(Failure::Refused("no".into()).message(), "no");
         assert_eq!(Failure::Unreachable("down".into()).message(), "down");
+        assert_eq!(Failure::OfferGone("gone".into()).message(), "gone");
+        assert_eq!(Failure::SignedOut("out".into()).message(), "out");
+        let taken = Taken { agent: AgentName { name: "a".into(), label: "A".into() }, reconnect: true, replace: false };
+        assert_eq!(Failure::Taken(taken, "taken".into()).message(), "taken");
+        assert_eq!(agent_of(&json!({"name": "a"})), Some(AgentName { name: "a".into(), label: "a".into() }));
+        assert_eq!(agent_of(&json!({"name": ""})), None);
     }
 }

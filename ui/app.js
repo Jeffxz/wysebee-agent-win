@@ -246,11 +246,11 @@ function toolRows(s) {
   const paired = s.state === 'paired';
   const allowed = (list) => list.filter((x) => x.status === 'approved').length;
   const switched = (on) => (on ? { text: 'On', kind: 'on' } : { text: 'Off', kind: '' });
-  const counted = (n, total, none) => (!paired ? { text: 'After pairing', kind: '' } : total === 0 ? { text: none, kind: '' } : { text: `${n} of ${total} allowed`, kind: n > 0 ? 'ok' : 'waits' });
+  const counted = (n, total, none) => (!paired ? { text: 'After signing in', kind: '' } : total === 0 ? { text: none, kind: '' } : { text: `${n} of ${total} allowed`, kind: n > 0 ? 'ok' : 'waits' });
   return [
     { name: 'Programs you allow', ops: 'Run local program', text: 'The programs set up for the agent in Wysebee, each run only after you allow it here: an argument list, never a shell; 60 seconds at most.', state: counted(allowed(s.programs || []), (s.programs || []).length, 'None set up') },
     { name: 'Skill scripts', ops: 'skill_run', text: 'The scripts a skill\'s SKILL.md declares, run in its folder on this PC once you allow the skill.', state: counted(allowed(s.skills || []), (s.skills || []).length, 'No skills') },
-    { name: 'Folders', ops: 'folder_find · folder_list · folder_read · folder_write', text: 'Find, list, read and (if you let it) write files in the folders you pick in the Folders tab — nothing else on this PC.', state: !paired ? { text: 'After pairing', kind: '' } : s.folders.length ? { text: `${s.folders.length} folder${s.folders.length === 1 ? '' : 's'}`, kind: 'ok' } : { text: 'None picked', kind: '' } },
+    { name: 'Folders', ops: 'folder_find · folder_list · folder_read · folder_write', text: 'Find, list, read and (if you let it) write files in the folders you pick in the Folders tab — nothing else on this PC.', state: !paired ? { text: 'After signing in', kind: '' } : s.folders.length ? { text: `${s.folders.length} folder${s.folders.length === 1 ? '' : 's'}`, kind: 'ok' } : { text: 'None picked', kind: '' } },
     { name: 'Run any program', ops: 'program_run', text: 'Any program the agent names, with your rights — never through a shell; dangerous ones are refused.', state: switched(s.any_program) },
     { name: 'See and control the screen', ops: 'screen_screenshot · screen_action', text: 'Screenshots, the mouse and the keyboard.', state: switched(s.screen_control) },
     { name: 'Work as a developer', ops: 'dev_shell · dev_job · dev_file', text: 'PowerShell and cmd commands and files anywhere on this PC, as you; background jobs.', state: switched(s.dev_access) },
@@ -281,7 +281,7 @@ function drawServer(s) {
   for (const node of document.querySelectorAll('.server-url')) node.textContent = s.cloud_url;
   const locked = s.state === 'paired' || s.state === 'waiting';
   $('server-locked').hidden = !locked;
-  $('server-locked').textContent = s.state === 'waiting' ? 'A pairing is under way with this server. Cancel it to switch servers.' : 'This PC is paired with this server. Unpair it (Settings) to switch servers.';
+  $('server-locked').textContent = s.state === 'waiting' ? 'A pairing is under way with this server. Cancel it to switch servers.' : 'This PC is paired with this server. Sign out (Settings) to switch servers.';
   $('server-url').disabled = locked;
   $('server-save').disabled = locked;
   $('server-default').disabled = locked || s.cloud_url_source !== 'saved';
@@ -330,6 +330,7 @@ function draw(s) {
     $('note').hidden = !s.note;
     $('refusal').textContent = s.message || '';
     $('refusal').hidden = !s.message;
+    drawSignIn(s);
   }
   if (s.state === 'waiting') {
     $('code').textContent = s.code || '';
@@ -354,6 +355,9 @@ function draw(s) {
   if (paired) {
     $('agent-label').textContent = s.agent.label || s.agent.name;
     $('agent-handle').textContent = '@' + s.agent.name;
+    const who = s.account ? s.account.email || s.account.name : '';
+    $('account').textContent = who ? `Signed in as ${who}` : '';
+    $('account').hidden = !who;
     const c = s.paused ? CONNECTION.paused : s.connected ? CONNECTION.connected : CONNECTION.down;
     $('connected').textContent = c.text;
     $('connected').className = 'pill' + (c.kind ? ` ${c.kind}` : '');
@@ -391,10 +395,66 @@ async function refresh() {
   }
 }
 
+// Unpaired: the sign-in form; the browser open on the sign-in page; a name that is an agent's
+// already (use it, take it over, or type another); or, on a server whose sign-in the app
+// cannot do, the code pairing.
+function drawSignIn(s) {
+  const t = s.taken;
+  $('signing-in').hidden = !s.signing_in;
+  $('taken').hidden = s.signing_in || !t;
+  $('pair-form').hidden = s.signing_in || !!t || !s.code_only;
+  $('sign-in-form').hidden = s.signing_in || !!t || s.code_only;
+  if (!t) return;
+  const label = t.agent.label || t.agent.name;
+  const may = t.reconnect || t.replace;
+  if (t.reconnect) {
+    $('taken-ask').textContent = `You already have an agent named “${label}” (@${t.agent.name}) for a PC, with no PC paired now. Use it for this PC?`;
+    $('use-agent').textContent = `Use “${label}”`;
+    $('use-agent').className = 'primary';
+  } else if (t.replace) {
+    $('taken-ask').textContent = `You already have an agent named “${label}” (@${t.agent.name}), and it is paired with another PC now. Continue to unpair that PC and use this agent here?`;
+    $('use-agent').textContent = `Unpair the other PC and use “${label}”`;
+    $('use-agent').className = 'danger-solid';
+  } else {
+    $('taken-ask').textContent = `You already have an agent named “${label}”, and it is not an agent for a PC, so it cannot be used here. Choose another name.`;
+  }
+  $('taken-ask').className = t.replace && !t.reconnect ? 'banner warn' : '';
+  $('taken-keeps').hidden = !may;
+  $('use-agent').hidden = !may;
+}
+
+async function signIn(signUp) {
+  const name = $('agent-name').value;
+  if (!$('agent-name').reportValidity()) return;
+  $('sign-in').disabled = $('sign-up').disabled = true;
+  // The browser opens; the window says so on its next status.
+  setTimeout(refresh, 300);
+  await run('sign_in', { name, signUp });
+  $('sign-in').disabled = $('sign-up').disabled = false;
+}
+
+$('sign-in-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  signIn(false);
+});
+$('sign-up').addEventListener('click', () => signIn(true));
+$('cancel-sign-in').addEventListener('click', () => run('cancel_sign_in'));
+$('use-agent').addEventListener('click', async () => {
+  $('use-agent').disabled = true;
+  setTimeout(refresh, 300);
+  await run('reconnect', { replace: !!(last && last.taken && !last.taken.reconnect && last.taken.replace) });
+  $('use-agent').disabled = false;
+});
+$('other-name').addEventListener('click', async () => {
+  await run('cancel_pairing');
+  $('agent-name').focus();
+  $('agent-name').select();
+});
+
 $('pair-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   $('pair').disabled = true;
-  await run('start_pairing', { name: $('agent-name').value });
+  await run('start_pairing', { name: $('code-name').value });
   $('pair').disabled = false;
 });
 $('cancel').addEventListener('click', () => run('cancel_pairing'));

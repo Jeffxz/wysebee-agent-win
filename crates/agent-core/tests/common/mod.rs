@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use agent_core::secrets::MemorySecrets;
 use agent_core::{Agent, Options, Step, Timing};
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{Form, Path as UrlPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -72,6 +72,41 @@ pub struct Cloud {
     pub poll_gate: Option<Arc<Semaphore>>,
     /// When set, a skill's file, once asked for (in `file_gets`), waits for a permit.
     pub file_gate: Option<Arc<Semaphore>>,
+
+    /// The fake's own address.
+    pub url: String,
+    // Signing in (2026-12-09): the web config, a fake Auth0 under `/auth/`, offers and claims.
+    /// What `/api/v1/web/config` answers; None: the fake's own Auth0.
+    pub web_config: Option<Value>,
+    /// What discovery answers instead of the fake's endpoints.
+    pub discovery: Option<Value>,
+    /// The PKCE challenge the browser was sent to the sign-in page with.
+    pub challenge: Option<String>,
+    /// Every token request's form; the status it answers (a 200 is the tokens).
+    pub token_forms: Vec<HashMap<String, String>>,
+    pub token_status: u16,
+    /// The ID token's claims.
+    pub claims: Value,
+    /// Offers made, with the bearer each came with; what one answers instead.
+    pub offer_bearers: Vec<String>,
+    pub offer_answer: Option<(u16, Value)>,
+    /// How long an offer is good, as said.
+    pub offer_expires_in: u64,
+    /// The offers a start has paired with: used up (a start refused leaves its offer good).
+    pub used_offers: Vec<String>,
+    /// The `name_taken` that a start with an offer, or a claim, answers while set: the agent,
+    /// `reconnect` and `replace`.
+    pub taken: Option<(Value, bool, bool)>,
+    /// Every claim: its bearer and body; what one answers instead.
+    pub claims_made: Vec<(String, Value)>,
+    pub claim_answer: Option<(u16, Value)>,
+}
+
+pub const ACCESS_TOKEN: &str = "the-access-token";
+pub const AUTH_CODE: &str = "the-auth-code";
+
+fn taken_body(agent: &Value, reconnect: bool, replace: bool) -> Value {
+    json!({"detail": "You already have an agent with that name.", "code": "name_taken", "agent": agent, "reconnect": reconnect, "replace": replace})
 }
 
 pub type Shared = Arc<Mutex<Cloud>>;
@@ -101,8 +136,74 @@ async fn start(State(cloud): State<Shared>, Json(body): Json<Value>) -> (StatusC
     if let Some((status, answer)) = c.start_answer.clone() {
         return (StatusCode::from_u16(status).unwrap(), Json(answer));
     }
+    if let Some(offer) = body.get("offer") {
+        // Started with an offer: an offer this fake made (its number), unused; then paired at
+        // once as a new agent, unless the name is taken.
+        let n = offer.as_str().and_then(|o| o.strip_prefix("offer-")).and_then(|n| n.parse::<usize>().ok());
+        let token = offer.as_str().unwrap_or("").to_string();
+        if n.is_none_or(|n| n == 0 || n > c.offer_bearers.len()) || c.used_offers.contains(&token) {
+            return (StatusCode::NOT_FOUND, Json(json!({"detail": "That sign-in has run out.", "code": "offer_unknown"})));
+        }
+        if let Some((agent, reconnect, replace)) = c.taken.clone() {
+            return (StatusCode::CONFLICT, Json(taken_body(&agent, reconnect, replace)));
+        }
+        c.hash = body["secret_hash"].as_str().map(str::to_string);
+        c.mode = Mode::Paired;
+        c.used_offers.push(token);
+        return (StatusCode::OK, Json(json!({"id": LINK_ID, "code": null, "expires_in": 0, "agent": {"name": "pc-helper", "label": "PC helper"}})));
+    }
     c.hash = body["secret_hash"].as_str().map(str::to_string);
     (StatusCode::OK, Json(json!({"id": LINK_ID, "code": "ABCDEFGH", "expires_in": 600})))
+}
+
+async fn web_config(State(cloud): State<Shared>) -> Json<Value> {
+    let c = cloud.lock().unwrap();
+    Json(c.web_config.clone().unwrap_or_else(|| json!({"edition": "cloud", "auth": {"mode": "oidc", "issuer": format!("{}/auth", c.url), "client_id": "the-site", "audience": "https://app.example/api", "desktop_client_id": "the-desktop-client"}})))
+}
+
+async fn discovery(State(cloud): State<Shared>) -> Json<Value> {
+    let c = cloud.lock().unwrap();
+    let url = &c.url;
+    Json(c.discovery.clone().unwrap_or_else(|| json!({"authorization_endpoint": format!("{url}/auth/authorize"), "token_endpoint": format!("{url}/auth/oauth/token")})))
+}
+
+async fn token(State(cloud): State<Shared>, Form(form): Form<HashMap<String, String>>) -> (StatusCode, Json<Value>) {
+    let mut c = cloud.lock().unwrap();
+    c.token_forms.push(form.clone());
+    let verifier = form.get("code_verifier").cloned().unwrap_or_default();
+    let s256 = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, Sha256::digest(verifier.as_bytes()));
+    if c.token_status != 200 || form.get("code").map(String::as_str) != Some(AUTH_CODE) || c.challenge.as_deref() != Some(s256.as_str()) {
+        return (StatusCode::from_u16(if c.token_status == 200 { 400 } else { c.token_status }).unwrap(), Json(json!({"error": "invalid_grant"})));
+    }
+    let id_token = format!("h.{}.s", base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, c.claims.to_string()));
+    (StatusCode::OK, Json(json!({"access_token": ACCESS_TOKEN, "id_token": id_token, "token_type": "Bearer"})))
+}
+
+async fn offers(State(cloud): State<Shared>, headers: HeaderMap) -> (StatusCode, Json<Value>) {
+    let mut c = cloud.lock().unwrap();
+    c.offer_bearers.push(bearer(&headers));
+    if let Some((status, answer)) = c.offer_answer.clone() {
+        return (StatusCode::from_u16(status).unwrap(), Json(answer));
+    }
+    let n = c.offer_bearers.len();
+    (StatusCode::OK, Json(json!({"id": format!("o{n}"), "token": format!("offer-{n}"), "expires_in": c.offer_expires_in, "cloud": "https://app.example"})))
+}
+
+async fn claim(State(cloud): State<Shared>, headers: HeaderMap, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
+    let mut c = cloud.lock().unwrap();
+    c.claims_made.push((bearer(&headers), body.clone()));
+    if let Some((status, answer)) = c.claim_answer.clone() {
+        return (StatusCode::from_u16(status).unwrap(), Json(answer));
+    }
+    if let Some((agent, reconnect, replace)) = c.taken.clone() {
+        let may = if body["replace"] == true { replace } else { reconnect };
+        if !may || body["reconnect"] != true {
+            return (StatusCode::CONFLICT, Json(taken_body(&agent, reconnect, replace)));
+        }
+        c.mode = Mode::Paired;
+        return (StatusCode::OK, Json(json!({"link": {}, "agent": agent})));
+    }
+    (StatusCode::CONFLICT, Json(json!({"detail": "That code is not one Wysebee knows.", "code": "code_unknown"})))
 }
 
 async fn poll(State(cloud): State<Shared>, UrlPath(id): UrlPath<String>, headers: HeaderMap, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
@@ -216,6 +317,20 @@ pub async fn fake() -> Fake {
         expires_in: Some(432),
         poll_gate: None,
         file_gate: None,
+        url: String::new(),
+        web_config: None,
+        discovery: None,
+        challenge: None,
+        token_forms: vec![],
+        token_status: 200,
+        claims: json!({"email": "alex@example.com", "name": "Alex"}),
+        offer_bearers: vec![],
+        offer_answer: None,
+        offer_expires_in: 600,
+        used_offers: vec![],
+        taken: None,
+        claims_made: vec![],
+        claim_answer: None,
     }));
     let app = Router::new()
         .route("/api/v1/agent-links/start", post(start))
@@ -223,9 +338,15 @@ pub async fn fake() -> Fake {
         .route("/api/v1/agent-links/{id}/calls/{call}/result", post(result))
         .route("/api/v1/agent-links/{id}/skill-files/{file}", get(skill_file))
         .route("/api/v1/agent-links/{id}", delete(unpair))
+        .route("/api/v1/web/config", get(web_config))
+        .route("/api/v1/agent-links/offers", post(offers))
+        .route("/api/v1/agent-links/claim", post(claim))
+        .route("/auth/.well-known/openid-configuration", get(discovery))
+        .route("/auth/oauth/token", post(token))
         .with_state(cloud.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    cloud.lock().unwrap().url = url.clone();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Fake { url, cloud }
 }
@@ -276,6 +397,57 @@ pub struct Bench {
     pub dir: tempfile::TempDir,
     pub secrets: Arc<MemorySecrets>,
     pub screen: Arc<FakeScreen>,
+    pub browser: Arc<FakeBrowser>,
+}
+
+/// What the fake browser does with the sign-in page it is opened on.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Does {
+    /// The person signs in: back to the redirect with the code and the page's state.
+    SignIn,
+    /// The person says no on the provider's page.
+    Deny,
+    /// Back with a state that is not the page's.
+    WrongState,
+    /// Nothing: the person never finishes.
+    Nothing,
+    /// The browser cannot be opened.
+    Fails,
+}
+
+/// The person's browser: every page it was opened on, and what it then does. Never a real one.
+pub struct FakeBrowser {
+    pub opened: Mutex<Vec<String>>,
+    pub does: Mutex<Does>,
+    /// The fake cloud whose sign-in page this is (to hand it the PKCE challenge).
+    pub cloud: Mutex<Option<Shared>>,
+}
+
+impl FakeBrowser {
+    pub fn open(&self, url: &str) -> Result<(), String> {
+        self.opened.lock().unwrap().push(url.to_string());
+        let does = self.does.lock().unwrap().clone();
+        if does == Does::Fails {
+            return Err("no browser".into());
+        }
+        let page = reqwest::Url::parse(url).unwrap();
+        let q: HashMap<String, String> = page.query_pairs().into_owned().collect();
+        if let Some(cloud) = self.cloud.lock().unwrap().as_ref() {
+            cloud.lock().unwrap().challenge = q.get("code_challenge").cloned();
+        }
+        let redirect = q["redirect_uri"].clone();
+        let state = q["state"].clone();
+        let back = match does {
+            Does::SignIn => format!("{redirect}?code={AUTH_CODE}&state={state}"),
+            Does::Deny => format!("{redirect}?error=access_denied&state={state}"),
+            Does::WrongState => format!("{redirect}?code={AUTH_CODE}&state=not-{state}"),
+            Does::Nothing | Does::Fails => return Ok(()),
+        };
+        tokio::spawn(async move {
+            let _ = reqwest::get(back).await;
+        });
+        Ok(())
+    }
 }
 
 /// A screen of 1600 × 900, white, the pointer at its middle: what was done to it is kept, and
@@ -313,7 +485,12 @@ impl Bench {
         for sub in ["state", "home", "bin"] {
             std::fs::create_dir_all(dir.path().join(sub)).unwrap();
         }
-        Bench { dir, secrets: Arc::new(MemorySecrets::new()), screen: Arc::new(FakeScreen { actions: Mutex::new(vec![]), failing: Mutex::new(None) }) }
+        Bench {
+            dir,
+            secrets: Arc::new(MemorySecrets::new()),
+            screen: Arc::new(FakeScreen { actions: Mutex::new(vec![]), failing: Mutex::new(None) }),
+            browser: Arc::new(FakeBrowser { opened: Mutex::new(vec![]), does: Mutex::new(Does::SignIn), cloud: Mutex::new(None) }),
+        }
     }
 
     pub fn state_dir(&self) -> PathBuf {
@@ -343,6 +520,7 @@ impl Bench {
             grace: Duration::from_secs(10),
             download: Duration::from_secs(5),
             settle: Duration::from_millis(1),
+            sign_in: Duration::from_secs(5),
         }
     }
 
@@ -357,11 +535,26 @@ impl Bench {
             version: "0.1.0".into(),
             timing,
             screen: Some(self.screen.clone()),
+            open_url: {
+                let browser = self.browser.clone();
+                Arc::new(move |url: &str| browser.open(url))
+            },
+            callback_ports: vec![0],
         }
     }
 
     pub fn agent(&self, fake: &Fake) -> Agent {
+        *self.browser.cloud.lock().unwrap() = Some(fake.cloud.clone());
         Agent::open(self.options(Some(&fake.url), Bench::timing()))
+    }
+
+    /// The sign-in pages the browser was opened on.
+    pub fn opened(&self) -> Vec<String> {
+        self.browser.opened.lock().unwrap().clone()
+    }
+
+    pub fn browser_does(&self, does: Does) {
+        *self.browser.does.lock().unwrap() = does;
     }
 
     /// A program in the programs folder doing what `body` says (`tests/support/program.rs`);

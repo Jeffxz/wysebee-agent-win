@@ -13,6 +13,7 @@
 //! - [`secrets`]: the link's secret, in the Credential Manager.
 //! - [`cloud`]: which Wysebee Cloud, and the rule its address must pass.
 //! - [`link`]: the protocol's HTTP calls.
+//! - [`signin`]: signing in to Wysebee in the person's browser, so pairing needs no code.
 //! - [`agent`]: the [`Agent`] the shell drives: pairing, the poll loop, the calls.
 //!
 //! Nothing here knows of Tauri. **Every folder, the secret store, the cloud address and
@@ -30,12 +31,13 @@ pub mod link;
 pub mod programs;
 pub mod screen;
 pub mod secrets;
+pub mod signin;
 pub mod skills;
 
 #[cfg(test)]
 pub(crate) mod links;
 
-pub use agent::{Agent, Options, Status, Step, Timing};
+pub use agent::{Agent, OpenUrl, Options, Status, Step, Timing};
 
 /// The app's version: the workspace `Cargo.toml`'s.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
