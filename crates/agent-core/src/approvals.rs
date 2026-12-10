@@ -27,6 +27,7 @@ use serde_json::Value;
 
 use crate::folders::Folder;
 use crate::programs::{self, Part, Program};
+use crate::signin::Account;
 use crate::skills::{self, Entry, SyncedFile};
 
 pub const STATE_FILE: &str = "state.json";
@@ -177,6 +178,14 @@ pub struct State {
     /// Development Toolkit through adb. Off by default, forgotten on unpairing.
     #[serde(default)]
     pub android_dev: bool,
+    /// Who signed in to pair this PC (2026-12-09): their email and name, shown in the window.
+    /// Forgotten with the pairing. Never a token: those are kept in memory only.
+    #[serde(default)]
+    pub account: Option<Account>,
+    /// The person signed out here: the next sign-in asks for them again (`prompt=login`), so
+    /// another account can be chosen. Kept until they sign in.
+    #[serde(default)]
+    pub signed_out: bool,
 }
 
 impl State {
@@ -320,6 +329,7 @@ impl State {
         self.screen_control = false;
         self.dev_access = false;
         self.android_dev = false;
+        self.account = None;
     }
 }
 

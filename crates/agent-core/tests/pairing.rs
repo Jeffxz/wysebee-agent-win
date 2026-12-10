@@ -339,7 +339,7 @@ async fn the_link_follows_no_redirect() {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     let client = agent_core::link::Client::default();
-    let answer = client.start(&base, "PC helper", "a-secret", "Test PC", "0.1.0", std::time::Duration::from_secs(5)).await;
+    let answer = client.start(&base, "PC helper", "a-secret", "Test PC", "0.1.0", None, std::time::Duration::from_secs(5)).await;
     assert_eq!(answer.unwrap_err().message(), "Wysebee Cloud answered 307.");
     assert_eq!(followed.load(Ordering::SeqCst), 0);
 }

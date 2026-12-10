@@ -15,20 +15,21 @@ type `wysebee-windows`.
 
 ## How it works
 
-1. Open Wysebee Agent, type a name for a new agent, click **Pair**. It shows a code
-   (`XXXX-XXXX`).
-2. In Wysebee, under **Devices**, type the code: on the website (the agent then lives in
-   Wysebee Cloud, which runs it, so the PC needs no Wysebee Desktop) or in Wysebee Desktop
-   (it runs there). Pairing creates a new agent; if the name is taken by an agent of this kind with no device now,
-   Wysebee offers to reconnect to it instead (nothing is allowed until you click Allow here
-   again). Only that agent runs programs on
-   this PC.
+1. Open Wysebee Agent, type a name for this PC's agent, click **Sign in** (or **Sign up**
+   for a new account). Your browser opens Wysebee's sign-in; once you are signed in, the PC
+   pairs by itself, as a new agent: no code to type. The agent lives in Wysebee Cloud, which
+   runs it, so the PC needs no Wysebee Desktop.
+2. If the name is already one of your Windows agents, the window asks first. With no PC
+   paired to it now (you signed out here, say), **Use "…"** pairs this PC with it again: it
+   keeps its chats, settings and tools. When another PC has it, the window says so, and
+   continuing unpairs that PC. Nothing is allowed here until you click Allow again. Only
+   that agent runs programs on this PC.
 3. In Wysebee, on that agent's **Tools** tab, add a "Run local program" tool: a program,
    its fixed arguments and the blanks the agent fills.
 4. The program shows up in Wysebee Agent's window with its whole command line, **waiting**.
    Click **Allow**. Change it in Wysebee later and it waits again.
 5. The agent can now run it. The switch "Let Wysebee run programs on this PC" pauses
-   everything; **Unpair** ends it.
+   everything; **Sign out** (Settings) ends the pairing, and the agent stays in Wysebee.
 
 ### Skills
 
@@ -215,7 +216,15 @@ cargo run -p agent-app
 
 Or, while unpaired, enter the address in the window's **Server** tab (https, or http to
 this computer); the saved address wins over the variable, which is only the default ("Use the
-default" goes back to it, else to `https://app.wysebee.com`).
+default" goes back to it, else to `https://app.wysebee.com`). Then sign in as above. A cloud
+whose sign-in the app cannot do (a self-hosted one with an access token) pairs with a code
+instead: the window shows a name field and **Pair**, and you type the code in that Wysebee
+under **Devices**.
+
+Signing in uses the cloud's own Auth0 application (the web config's `client_id`), with
+PKCE, and comes back to `http://127.0.0.1:47823/callback`, where the app listens only while
+you sign in. That address must be an Allowed Callback URL of the application.
+
 A state folder other than the default has a Credential Manager item of its own, so the two
 copies' pairings never replace each other.
 
@@ -236,7 +245,7 @@ outside this repository.
 
 | What | Where |
 | --- | --- |
-| State: the pairing (link id, agent, cloud address), the pause switch, the agent's programs as the cloud last sent them, what you allowed, the folders you picked (forgotten when you unpair) | `%LOCALAPPDATA%\Wysebee Agent\state.json` |
+| State: the pairing (link id, agent, cloud address), who signed in (email and name; never a token), the pause switch, the agent's programs as the cloud last sent them, what you allowed, the folders you picked (forgotten when you unpair) | `%LOCALAPPDATA%\Wysebee Agent\state.json` |
 | The link's secret | Windows Credential Manager, generic credential, service `com.wysebee.agent.win`, account `link-secret` (another state folder: `link-secret <16 hex digits of the folder path's SHA-256>`) |
 | The approved copy of each skill (its synced files, and any you put there) | `%LOCALAPPDATA%\Wysebee Agent\skills\<name>\` |
 | Skill files downloaded and checked, by SHA-256 (shown while a skill waits; never run) | `%LOCALAPPDATA%\Wysebee Agent\skill-cache\` |

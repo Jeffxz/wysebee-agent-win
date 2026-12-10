@@ -45,6 +45,12 @@ async fn main() {
         timing: Timing::default(),
         // No screen control without the window: its switch is there.
         screen: None,
+        // Pairs with a code here; a sign-in page would be printed for the person to open.
+        open_url: Arc::new(|url: &str| {
+            eprintln!("open {url}");
+            Ok(())
+        }),
+        callback_port: agent_core::signin::CALLBACK_PORT,
     });
     if let Err(e) = agent.start_pairing(&name).await {
         eprintln!("could not start pairing: {e}");

@@ -27,5 +27,5 @@ hex = "0.4"
 dunce = "1"
 # The screen's picture (screen.rs): scaled and sent as a JPEG.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sync", "time", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sync", "time", "io-util", "net"] }
 tracing = "0.1"
