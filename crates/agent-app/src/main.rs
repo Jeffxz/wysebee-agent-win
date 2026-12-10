@@ -304,7 +304,7 @@ fn main() {
             let rundll32 = windows.join("System32").join("rundll32.exe");
             std::process::Command::new(rundll32).arg("url.dll,FileProtocolHandler").arg(url).spawn().map(|_| ()).map_err(|e| e.to_string())
         }),
-        callback_port: agent_core::signin::CALLBACK_PORT,
+        callback_ports: agent_core::signin::CALLBACK_PORTS.to_vec(),
     });
     tracing::info!(version = agent_core::VERSION, state_dir = %state_dir.display(), cloud = %agent.cloud().0, "agent_starting");
 

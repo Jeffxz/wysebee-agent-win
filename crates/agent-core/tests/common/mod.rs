@@ -158,7 +158,7 @@ async fn start(State(cloud): State<Shared>, Json(body): Json<Value>) -> (StatusC
 
 async fn web_config(State(cloud): State<Shared>) -> Json<Value> {
     let c = cloud.lock().unwrap();
-    Json(c.web_config.clone().unwrap_or_else(|| json!({"edition": "cloud", "auth": {"mode": "oidc", "issuer": format!("{}/auth", c.url), "client_id": "the-client", "audience": "https://app.example/api"}})))
+    Json(c.web_config.clone().unwrap_or_else(|| json!({"edition": "cloud", "auth": {"mode": "oidc", "issuer": format!("{}/auth", c.url), "client_id": "the-site", "audience": "https://app.example/api", "desktop_client_id": "the-desktop-client"}})))
 }
 
 async fn discovery(State(cloud): State<Shared>) -> Json<Value> {
@@ -539,7 +539,7 @@ impl Bench {
                 let browser = self.browser.clone();
                 Arc::new(move |url: &str| browser.open(url))
             },
-            callback_port: 0,
+            callback_ports: vec![0],
         }
     }
 

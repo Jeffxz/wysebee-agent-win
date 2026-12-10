@@ -50,7 +50,7 @@ async fn main() {
             eprintln!("open {url}");
             Ok(())
         }),
-        callback_port: agent_core::signin::CALLBACK_PORT,
+        callback_ports: agent_core::signin::CALLBACK_PORTS.to_vec(),
     });
     if let Err(e) = agent.start_pairing(&name).await {
         eprintln!("could not start pairing: {e}");

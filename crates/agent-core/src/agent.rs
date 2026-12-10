@@ -118,9 +118,9 @@ pub struct Options {
     /// Open a web page in the person's browser: the provider's sign-in page (the shell's
     /// opener; a test's fake browser).
     pub open_url: OpenUrl,
-    /// The port the provider sends the person back to ([`signin::CALLBACK_PORT`]; 0 in the
-    /// tests: any free one).
-    pub callback_port: u16,
+    /// The ports the provider may send the person back to, the first free one taken
+    /// ([`signin::CALLBACK_PORTS`]; `[0]` in the tests: any free one).
+    pub callback_ports: Vec<u16>,
 }
 
 /// A name the person typed that is an agent's already, and what may be done about it.
@@ -613,7 +613,7 @@ impl Agent {
         let cant = || "Wysebee's sign-in could not be reached. Check your connection, then try again.".to_string();
         let discovery = self.0.client.get_json(&format!("{issuer}.well-known/openid-configuration"), t.quick).await.map_err(|_| cant())?;
         let (authorize, token_endpoint) = signin::endpoints_of(&discovery).ok_or_else(cant)?;
-        let (listener, port) = signin::listen(self.0.opts.callback_port).await?;
+        let (listener, port) = signin::listen(&self.0.opts.callback_ports).await?;
         let redirect = signin::redirect_uri(port);
         let pkce = signin::Pkce::new();
         let state = signin::random_string(16);

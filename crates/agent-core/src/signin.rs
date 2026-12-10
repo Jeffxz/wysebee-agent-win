@@ -7,17 +7,19 @@
 //! GET  <cloud>/api/v1/web/config                  which sign-in the cloud has (mode_of)
 //! GET  <issuer>.well-known/openid-configuration   where to sign in (endpoints_of)
 //! the person's browser: authorize_url             they sign in, or sign up
-//! http://127.0.0.1:47823/callback                 the code comes back (wait_for_code)
+//! http://127.0.0.1:4782x/callback                 the code comes back (wait_for_code)
 //! POST <token endpoint> (code + PKCE)             the person's tokens
 //! POST <cloud>/api/v1/agent-links/offers (Bearer) a pairing offered to this PC
 //! POST <cloud>/api/v1/agent-links/start (offer)   paired at once, as a new agent
 //! ```
 //!
-//! The app signs in as the website does: the cloud's own Auth0 application (the web config's
-//! `client_id`), authorization code + PKCE (RFC 8252, a native app's loopback redirect),
-//! asking for the cloud's API as `audience`. The redirect is [`REDIRECT_PATH`] on 127.0.0.1 at
-//! [`CALLBACK_PORT`], which the Auth0 application must allow; the app listens there only while
-//! the person signs in, and takes one answer whose `state` is the one it sent. **The access
+//! The app signs in as the desktop apps' own Auth0 Native application, which the cloud names
+//! in its web config (`auth.desktop_client_id`; none: pair with a code): authorization code +
+//! PKCE (RFC 8252, a native app's loopback redirect), **no client secret** (one in an
+//! installed app is no secret), asking for the cloud's API as `audience`. Nothing of the
+//! application is in this code. The redirect is [`REDIRECT_PATH`] on 127.0.0.1 at the first
+//! free one of [`CALLBACK_PORTS`], which the application allows; the app listens there only
+//! while the person signs in, and takes one answer whose `state` is the one it sent. **The access
 //! token is kept in memory only**, until the pairing is made or the offer runs out, and never
 //! written anywhere; the pairing's own secret is what the app talks to the cloud with.
 //!
@@ -37,9 +39,9 @@ use tokio::net::TcpListener;
 
 use crate::cloud;
 
-/// The port the provider sends the person back to, on 127.0.0.1. Fixed: the Auth0 application
-/// allows this one address (`http://127.0.0.1:47823/callback`).
-pub const CALLBACK_PORT: u16 = 47823;
+/// The ports the provider may send the person back to, on 127.0.0.1, tried in this order: the
+/// Auth0 application allows these three addresses (`http://127.0.0.1:<port>/callback`).
+pub const CALLBACK_PORTS: [u16; 3] = [47820, 47821, 47822];
 pub const REDIRECT_PATH: &str = "/callback";
 /// What the app asks for: who the person is, and the cloud's API. Nothing offline.
 pub const SCOPE: &str = "openid profile email";
@@ -48,7 +50,7 @@ pub const WEB_CONFIG: &str = "/api/v1/web/config";
 /// How a cloud is signed in to, from its web config.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Mode {
-    /// An OpenID provider (Auth0).
+    /// An OpenID provider (Auth0), as the desktop apps' own application (`client_id`).
     Oidc { issuer: String, client_id: String, audience: String, connection: String },
     /// A self-hosted server with no sign-in: anyone here is its owner.
     Open,
@@ -56,11 +58,13 @@ pub enum Mode {
     Code,
 }
 
-/// The mode a web config (`GET /api/v1/web/config`) says.
+/// The mode a web config (`GET /api/v1/web/config`) says. Signing in needs the desktop apps'
+/// application (`desktop_client_id`): the site's own (`client_id`) does not allow their
+/// redirect.
 pub fn mode_of(config: &Value) -> Mode {
     let auth = &config["auth"];
-    let text = |key: &str| auth[key].as_str().unwrap_or("").to_string();
-    let (issuer, client_id) = (text("issuer"), text("client_id"));
+    let text = |key: &str| auth[key].as_str().unwrap_or("").trim().to_string();
+    let (issuer, client_id) = (text("issuer"), text("desktop_client_id"));
     if !issuer.is_empty() && !client_id.is_empty() {
         let issuer = if issuer.ends_with('/') { issuer } else { format!("{issuer}/") };
         return Mode::Oidc { issuer, client_id, audience: text("audience"), connection: text("connection") };
@@ -206,14 +210,17 @@ pub fn redirect_uri(port: u16) -> String {
     format!("http://127.0.0.1:{port}{REDIRECT_PATH}")
 }
 
-/// Listen for the provider's answer: 127.0.0.1 only, at `port` (0: any, for the tests). The
-/// port's own sentence when another program has it.
-pub async fn listen(port: u16) -> Result<(TcpListener, u16), String> {
-    let listener = TcpListener::bind(("127.0.0.1", port))
-        .await
-        .map_err(|_| format!("Signing in needs port {port} on this PC, and another program is using it. Quit that program, then try again."))?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    Ok((listener, port))
+/// Listen for the provider's answer: 127.0.0.1 only, at the first of `ports` that is free
+/// (0: any, for the tests). A sentence naming them when other programs have them all.
+pub async fn listen(ports: &[u16]) -> Result<(TcpListener, u16), String> {
+    for &port in ports {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
+            let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+            return Ok((listener, port));
+        }
+    }
+    let named: Vec<String> = ports.iter().map(u16::to_string).collect();
+    Err(format!("Signing in needs one of the ports {} on this PC, and other programs are using them. Quit one of them, then try again.", named.join(", ")))
 }
 
 const DONE_PAGE: &str = "<!doctype html><meta charset=utf-8><title>Wysebee Agent</title><body style=\"font-family:system-ui;padding:48px;text-align:center\"><h1>You're signed in</h1><p>You can close this tab and go back to Wysebee Agent.</p>";
@@ -288,12 +295,15 @@ mod tests {
 
     #[test]
     fn the_web_config_says_how_to_sign_in() {
-        let auth0 = json!({"edition": "cloud", "auth": {"mode": "oidc", "issuer": "https://auth.wysebee.com", "client_id": "abc", "audience": "https://app.wysebee.com/api", "connection": null}});
+        let auth0 = json!({"edition": "cloud", "auth": {"mode": "oidc", "issuer": "https://auth.wysebee.com", "client_id": "web", "audience": "https://app.wysebee.com/api", "connection": null, "desktop_client_id": "abc"}});
         assert_eq!(
             mode_of(&auth0),
             Mode::Oidc { issuer: "https://auth.wysebee.com/".into(), client_id: "abc".into(), audience: "https://app.wysebee.com/api".into(), connection: "".into() }
         );
-        let slash = json!({"auth": {"issuer": "https://id.example/", "client_id": "c", "connection": "email"}});
+        // The site's own application is not the desktop apps': without theirs, a code.
+        assert_eq!(mode_of(&json!({"auth": {"issuer": "https://id.example/", "client_id": "web", "desktop_client_id": null}})), Mode::Code);
+        assert_eq!(mode_of(&json!({"auth": {"issuer": "https://id.example/", "desktop_client_id": "  "}})), Mode::Code);
+        let slash = json!({"auth": {"issuer": "https://id.example/", "desktop_client_id": "c", "connection": "email"}});
         assert_eq!(mode_of(&slash), Mode::Oidc { issuer: "https://id.example/".into(), client_id: "c".into(), audience: "".into(), connection: "email".into() });
         assert_eq!(mode_of(&json!({"edition": "selfhost", "auth": {"mode": "none", "issuer": null}})), Mode::Open);
         assert_eq!(mode_of(&json!({"edition": "selfhost", "auth": {"mode": "token"}})), Mode::Code);
@@ -373,7 +383,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_listener_takes_one_answer_and_ignores_the_rest() {
-        let (listener, port) = listen(0).await.unwrap();
+        let (listener, port) = listen(&[0]).await.unwrap();
         let waiting = tokio::spawn(async move { wait_for_code(listener, "st", Duration::from_secs(5)).await });
         // A connection that says nothing, one that is not HTTP, and the browser's icon.
         drop(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap());
@@ -386,24 +396,28 @@ mod tests {
 
     #[tokio::test]
     async fn an_answer_that_is_not_ours_or_none_ends_the_wait() {
-        let (listener, port) = listen(0).await.unwrap();
+        let (listener, port) = listen(&[0]).await.unwrap();
         let waiting = tokio::spawn(async move { wait_for_code(listener, "st", Duration::from_secs(5)).await });
         let page = get(port, "GET /callback?error=access_denied&state=st HTTP/1.1\r\n\r\n").await;
         assert!(page.contains("Not signed in"));
         assert_eq!(waiting.await.unwrap(), Err(Waited::No(NoCode::Cancelled)));
 
-        let (listener, _) = listen(0).await.unwrap();
+        let (listener, _) = listen(&[0]).await.unwrap();
         assert_eq!(wait_for_code(listener, "st", Duration::from_millis(20)).await, Err(Waited::TimedOut));
 
-        // A port another program holds.
-        let (held, port) = listen(0).await.unwrap();
-        assert!(listen(port).await.unwrap_err().contains(&format!("port {port}")));
-        drop(held);
+        // Ports other programs hold: the next one is taken; none free is said.
+        let (held, port) = listen(&[0]).await.unwrap();
+        let (other, second) = listen(&[0]).await.unwrap();
+        let (next, at) = listen(&[port, 0]).await.unwrap();
+        assert!(at != port && at != second);
+        let why = listen(&[port, second]).await.unwrap_err();
+        assert!(why.contains(&format!("ports {port}, {second}")), "{why}");
+        drop((held, other, next));
     }
 
     #[tokio::test]
     async fn a_request_too_long_to_be_one_is_not_one() {
-        let (listener, port) = listen(0).await.unwrap();
+        let (listener, port) = listen(&[0]).await.unwrap();
         let waiting = tokio::spawn(async move { wait_for_code(listener, "st", Duration::from_secs(5)).await });
         let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         s.write_all(&vec![b'a'; 9000]).await.unwrap();

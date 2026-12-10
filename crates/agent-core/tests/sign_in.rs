@@ -31,13 +31,14 @@ async fn signing_in_pairs_this_mac_at_once_as_a_new_agent() {
     assert_eq!(opened.len(), 1);
     let q = query(&opened[0]);
     assert!(opened[0].starts_with(&format!("{}/auth/authorize?", fake.url)));
-    assert_eq!((q["client_id"].as_str(), q["audience"].as_str(), q["scope"].as_str()), ("the-client", "https://app.example/api", "openid profile email"));
+    assert_eq!((q["client_id"].as_str(), q["audience"].as_str(), q["scope"].as_str()), ("the-desktop-client", "https://app.example/api", "openid profile email"));
     assert!(q["redirect_uri"].starts_with("http://127.0.0.1:") && q["redirect_uri"].ends_with("/callback"));
     assert_eq!(q["code_challenge_method"], "S256");
     assert!(!q.contains_key("screen_hint") && !q.contains_key("prompt"));
     let form = fake.get(|c| c.token_forms[0].clone());
-    assert_eq!((form["grant_type"].as_str(), form["code"].as_str(), form["client_id"].as_str()), ("authorization_code", AUTH_CODE, "the-client"));
+    assert_eq!((form["grant_type"].as_str(), form["code"].as_str(), form["client_id"].as_str()), ("authorization_code", AUTH_CODE, "the-desktop-client"));
     assert_eq!(form["redirect_uri"], q["redirect_uri"]);
+    assert!(!form.contains_key("client_secret"), "a native app holds no secret");
 
     // The offer was asked for as the person, and the start carried it: paired, no code.
     assert_eq!(fake.get(|c| c.offer_bearers.clone()), vec![ACCESS_TOKEN.to_string()]);
@@ -266,7 +267,7 @@ async fn the_provider_must_be_reachable_and_secure() {
     fake.set(|c| c.discovery = Some(json!({"authorization_endpoint": "http://id.example/authorize", "token_endpoint": "http://id.example/token"})));
     assert_eq!(agent.sign_in("PC helper", false).await.unwrap_err(), cant);
     let url = fake.url.clone();
-    fake.set(|c| c.web_config = Some(json!({"auth": {"issuer": format!("{url}/nowhere"), "client_id": "c"}})));
+    fake.set(|c| c.web_config = Some(json!({"auth": {"issuer": format!("{url}/nowhere"), "desktop_client_id": "c"}})));
     assert_eq!(agent.sign_in("PC helper", false).await.unwrap_err(), cant);
     assert!(bench.opened().is_empty());
 
@@ -288,10 +289,10 @@ async fn the_callback_port_must_be_free() {
     let held = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = held.local_addr().unwrap().port();
     let mut options = bench.options(Some(&fake.url), Bench::timing());
-    options.callback_port = port;
+    options.callback_ports = vec![port];
     let agent = Agent::open(options);
     let why = agent.sign_in("PC helper", false).await.unwrap_err();
-    assert!(why.contains(&format!("port {port}")) && why.contains("another program"));
+    assert!(why.contains(&format!("ports {port}")) && why.contains("other programs"));
 }
 
 #[tokio::test]
@@ -300,6 +301,10 @@ async fn a_server_without_a_sign_in_the_app_can_do_pairs_with_a_code() {
     let agent = bench.agent(&fake);
     fake.set(|c| c.web_config = Some(json!({"edition": "selfhost", "auth": {"mode": "token"}})));
     assert_eq!(agent.sign_in("PC helper", false).await.unwrap_err(), "This server's sign-in cannot be done from the app. Pair with a code instead.");
+    // A cloud with the site's sign-in but no application for the desktop apps: a code too.
+    let url = fake.url.clone();
+    fake.set(|c| c.web_config = Some(json!({"edition": "cloud", "auth": {"mode": "oidc", "issuer": format!("{url}/auth"), "client_id": "the-site"}})));
+    assert!(agent.sign_in("PC helper", false).await.unwrap_err().contains("Pair with a code"));
     assert!(agent.status().code_only && bench.opened().is_empty());
     agent.start_pairing("PC helper").await.unwrap();
     assert_eq!(agent.status().code.as_deref(), Some("ABCD-EFGH"));
